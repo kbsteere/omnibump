@@ -112,6 +112,10 @@ omnibump --packages "github.com/docker/docker@v28.0.0"
 - A dependency the POM does not declare has no version to compare against: it
   is added to `<dependencyManagement>` at the requested version, which can
   still lower a version that would otherwise arrive transitively
+- Families pinned in lockstep stay together: an undeclared dependency is not
+  added when another requested dependency in the same `groupId` at the same
+  version was skipped as a downgrade (e.g. `jackson-core@2.21.7` is left out
+  when `jackson-databind@2.21.7` is skipped because the POM has 2.22.4)
 - Validation accepts a version equal to or newer than the requested one
 
 ```bash

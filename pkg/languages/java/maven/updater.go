@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/chainguard-dev/clog"
@@ -164,16 +165,18 @@ type pomPropertyUpdate struct {
 
 // dependencyPropertyUpdates moves property-backed dependency patches onto the
 // POM that defines the property. rootDir bounds the parent chain traversal.
-func dependencyPropertyUpdates(ctx context.Context, pomPath string, patches []Patch, explicitProperties map[string]string, rootDir string) ([]Patch, []pomPropertyUpdate, error) {
+// A patch older than the property's current value is skipped and returned in
+// skipped instead of becoming a property update.
+func dependencyPropertyUpdates(ctx context.Context, pomPath string, patches []Patch, explicitProperties map[string]string, rootDir string) ([]Patch, []pomPropertyUpdate, []Patch, error) {
 	if len(patches) == 0 {
-		return patches, nil, nil
+		return patches, nil, nil, nil
 	}
 
 	// We need the current POM contents to know whether a dependency version is
 	// inline or backed by a Maven property reference like ${version.netty}.
 	project, err := ParsePom(pomPath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to parse POM: %w", err)
+		return nil, nil, nil, fmt.Errorf("failed to parse POM: %w", err)
 	}
 
 	// matchedPatches are removed from the direct dependency patch list because
@@ -181,7 +184,11 @@ func dependencyPropertyUpdates(ctx context.Context, pomPath string, patches []Pa
 	matchedPatches := make(map[Patch]struct{})
 	// Multiple dependencies can share one property; all requested values must agree.
 	propertyValues := make(map[string]string)
+	// skippedProperties records properties whose requested value was older than
+	// the current one, so later patches reading the same property are skipped too.
+	skippedProperties := make(map[string]struct{})
 	var propertyUpdates []pomPropertyUpdate
+	var skipped []Patch
 	// parsed caches the POMs read to compare property values, starting with
 	// the one already parsed above.
 	parsed := map[string]*gopom.Project{pomPath: project}
@@ -212,7 +219,7 @@ func dependencyPropertyUpdates(ctx context.Context, pomPath string, patches []Pa
 				// Explicit property updates are appended by Maven.Update below.
 				if explicitValue, explicit := explicitProperties[propertyName]; explicit {
 					if patch.Version != "" && explicitValue != patch.Version {
-						return nil, nil, fmt.Errorf("%w: dependency %s:%s requests %s but property %s is explicitly set to %s",
+						return nil, nil, nil, fmt.Errorf("%w: dependency %s:%s requests %s but property %s is explicitly set to %s",
 							ErrVersionConflict, patch.GroupID, patch.ArtifactID, patch.Version, propertyName, explicitValue)
 					}
 					continue
@@ -226,8 +233,12 @@ func dependencyPropertyUpdates(ctx context.Context, pomPath string, patches []Pa
 				}
 				if propertyValue, alreadySet := propertyValues[propertyName]; alreadySet {
 					if propertyValue != patch.Version {
-						return nil, nil, fmt.Errorf("%w: dependencies using property %s request both %s and %s",
+						return nil, nil, nil, fmt.Errorf("%w: dependencies using property %s request both %s and %s",
 							ErrVersionConflict, propertyName, propertyValue, patch.Version)
+					}
+					if _, skip := skippedProperties[propertyName]; skip {
+						skipped = append(skipped, patch)
+						continue
 					}
 					clog.InfoContextf(ctx, "Patching %s:%s via property %s to %s (property already updated)",
 						patch.GroupID, patch.ArtifactID, dep.Version, propertyValue)
@@ -245,7 +256,7 @@ func dependencyPropertyUpdates(ctx context.Context, pomPath string, patches []Pa
 				// Reuse the existing resolver so current-vs-parent ownership stays consistent.
 				propertyPomPath, err := resolvePropertyPomPath(ctx, pomPath, propertyName, rootDir)
 				if err != nil {
-					return nil, nil, fmt.Errorf("failed to resolve file where property %s is set: %w", propertyName, err)
+					return nil, nil, nil, fmt.Errorf("failed to resolve file where property %s is set: %w", propertyName, err)
 				}
 				// Recorded before the downgrade check so a conflicting request for
 				// the same property is still an error.
@@ -253,6 +264,8 @@ func dependencyPropertyUpdates(ctx context.Context, pomPath string, patches []Pa
 				if current, ok := currentPropertyValue(ctx, parsed, pomPath, rootDir, propertyName); ok && mavenversion.IsDowngrade(current, patch.Version) {
 					clog.WarnContextf(ctx, "Skipping %s:%s: requested version %s is older than %s set by property %s",
 						patch.GroupID, patch.ArtifactID, patch.Version, current, propertyName)
+					skippedProperties[propertyName] = struct{}{}
+					skipped = append(skipped, patch)
 					continue
 				}
 				clog.InfoContextf(ctx, "Patching %s:%s via property %s in %s to %s",
@@ -273,7 +286,7 @@ func dependencyPropertyUpdates(ctx context.Context, pomPath string, patches []Pa
 			remainingPatches = append(remainingPatches, patch)
 		}
 	}
-	return remainingPatches, propertyUpdates, nil
+	return remainingPatches, propertyUpdates, skipped, nil
 }
 
 // propertyValueIn returns the value the POM at pomPath sets for property,
@@ -321,6 +334,12 @@ func currentPropertyValue(ctx context.Context, parsed map[string]*gopom.Project,
 // UpdatePom updates a POM file with the given patches and properties.
 // Returns the marshaled XML content of the updated POM.
 func UpdatePom(ctx context.Context, pomPath string, patches []Patch, properties map[string]string) ([]byte, error) {
+	return updatePom(ctx, pomPath, patches, properties, nil)
+}
+
+// updatePom is UpdatePom with the patches already skipped as downgrades
+// elsewhere, so undeclared members of their family are held back too.
+func updatePom(ctx context.Context, pomPath string, patches []Patch, properties map[string]string, skipped []Patch) ([]byte, error) {
 	// Parse the POM
 	project, err := ParsePom(pomPath)
 	if err != nil {
@@ -328,7 +347,7 @@ func UpdatePom(ctx context.Context, pomPath string, patches []Patch, properties 
 	}
 
 	// Apply patches
-	project, err = PatchProject(ctx, project, patches, properties)
+	project, err = patchProject(ctx, project, patches, properties, skipped)
 	if err != nil {
 		return nil, fmt.Errorf("failed to patch project: %w", err)
 	}
@@ -370,10 +389,13 @@ func resolveVersion(version string, properties *gopom.Properties) string {
 // so it is later added to DependencyManagement without a <version> element.
 // When a dependency version is a property reference (e.g. ${log4j2.version}),
 // the property is automatically added to propertyPatches so it gets updated.
-func applyPatchesToDeps(ctx context.Context, deps *[]gopom.Dependency, patches []Patch, missingDeps map[Patch]Patch, propertyPatches map[string]string) {
+// A patch older than the dependency's literal version is skipped and
+// returned.
+func applyPatchesToDeps(ctx context.Context, deps *[]gopom.Dependency, patches []Patch, missingDeps map[Patch]struct{}, propertyPatches map[string]string, applied map[Patch]struct{}) []Patch {
 	if deps == nil {
-		return
+		return nil
 	}
+	var skipped []Patch
 	for i, dep := range *deps {
 		clog.DebugContextf(ctx, "Checking dependency: %s:%s @ %s", dep.GroupID, dep.ArtifactID, dep.Version)
 		for _, patch := range patches {
@@ -406,20 +428,46 @@ func applyPatchesToDeps(ctx context.Context, deps *[]gopom.Dependency, patches [
 				clog.WarnContextf(ctx, "Skipping %s:%s: requested version %s is older than %s already set",
 					patch.GroupID, patch.ArtifactID, patch.Version, dep.Version)
 				delete(missingDeps, patch)
+				skipped = append(skipped, patch)
 				continue
 			}
 			clog.InfoContextf(ctx, "Patching %s:%s from %s to %s (scope: %s)",
 				patch.GroupID, patch.ArtifactID, dep.Version, patch.Version, patch.Scope)
 			(*deps)[i].Version = patch.Version
+			applied[patch] = struct{}{}
 			delete(missingDeps, patch)
 		}
 	}
+	return skipped
+}
+
+// unappliedPatches returns the patches that no entry took, so a patch that
+// updated one entry is not reported as skipped because another entry is newer.
+func unappliedPatches(patches []Patch, applied map[Patch]struct{}) []Patch {
+	var out []Patch
+	for _, patch := range patches {
+		if _, ok := applied[patch]; !ok {
+			out = append(out, patch)
+		}
+	}
+	return out
 }
 
 // PatchProject applies dependency and property patches to a parsed pom.xml.
 // project is a gopom.Project — a Go struct that mirrors the Maven POM XML
 // schema and can be round-tripped back to XML via project.Marshal().
 func PatchProject(ctx context.Context, project *gopom.Project, patches []Patch, propertyPatches map[string]string) (*gopom.Project, error) {
+	return patchProject(ctx, project, patches, propertyPatches, nil)
+}
+
+// patchProject is PatchProject with the patches already skipped as
+// downgrades elsewhere (for example through a property in a parent POM).
+//
+// Families such as jackson or netty are pinned in lockstep. A patch for a
+// dependency the POM does not declare is held back when a patch in the same
+// group at the same version was skipped, so the family is not split between
+// the newer version that was kept and the older pinned one.
+func patchProject(ctx context.Context, project *gopom.Project, patches []Patch, propertyPatches map[string]string, skipped []Patch) (*gopom.Project, error) {
 	if propertyPatches == nil {
 		propertyPatches = make(map[string]string)
 	}
@@ -429,16 +477,23 @@ func PatchProject(ctx context.Context, project *gopom.Project, patches []Patch, 
 	}
 
 	// Track dependencies that weren't found (will be added to DependencyManagement)
-	missingDeps := make(map[Patch]Patch)
+	missingDeps := make(map[Patch]struct{}, len(patches))
 	for _, p := range patches {
 		clog.InfoContextf(ctx, "Processing patch: %s:%s @ %s", p.GroupID, p.ArtifactID, p.Version)
-		missingDeps[p] = p
+		missingDeps[p] = struct{}{}
 	}
 
-	applyPatchesToDeps(ctx, project.Dependencies, patches, missingDeps, propertyPatches)
+	// applied records the patches written to at least one entry, across both
+	// dependency lists.
+	applied := make(map[Patch]struct{})
+	skipped = append(skipped, applyPatchesToDeps(ctx, project.Dependencies, patches, missingDeps, propertyPatches, applied)...)
 	if project.DependencyManagement != nil {
-		applyPatchesToDeps(ctx, project.DependencyManagement.Dependencies, patches, missingDeps, propertyPatches)
+		skipped = append(skipped, applyPatchesToDeps(ctx, project.DependencyManagement.Dependencies, patches, missingDeps, propertyPatches, applied)...)
 	}
+	// A property whose requested value is older than the current one is a
+	// downgrade, so the patches that read it count as skipped.
+	skipped = append(skipped, heldPropertyPatches(project, patches, propertyPatches)...)
+	skipped = unappliedPatches(skipped, applied)
 
 	// Add missing dependencies to DependencyManagement
 	if len(missingDeps) > 0 {
@@ -450,11 +505,18 @@ func PatchProject(ctx context.Context, project *gopom.Project, patches []Patch, 
 			project.DependencyManagement.Dependencies = &[]gopom.Dependency{}
 		}
 
+		// Walk patches rather than the map so additions keep the request order
+		// and the same request always writes the same POM.
 		for _, md := range patches {
 			if _, missing := missingDeps[md]; !missing {
 				continue
 			}
 			delete(missingDeps, md)
+			if kept, held := keptFamilyMember(md, skipped); held {
+				clog.WarnContextf(ctx, "Skipping %s:%s: %s:%s in the same group is kept at a newer version than the requested %s",
+					md.GroupID, md.ArtifactID, kept.GroupID, kept.ArtifactID, md.Version)
+				continue
+			}
 			clog.InfoContextf(ctx, "Adding missing dependency: %s:%s @ %s", md.GroupID, md.ArtifactID, md.Version)
 			// A wildcard (unset) or "none" patch that matched nothing falls back to
 			// pinning the plain classifier-less artifact.
@@ -809,4 +871,56 @@ func parseProperties(ctx context.Context, propertyFile, propertiesFlag string) (
 	}
 
 	return propertiesPatches, nil
+}
+
+// heldPropertyPatches returns the patches that read a property whose requested
+// value is older than the one the POM already sets. The property is a downgrade,
+// so these patches count as skipped and their undeclared family is held back
+// with them.
+func heldPropertyPatches(project *gopom.Project, patches []Patch, propertyPatches map[string]string) []Patch {
+	if project.Properties == nil {
+		return nil
+	}
+	sets := []*[]gopom.Dependency{project.Dependencies}
+	if project.DependencyManagement != nil {
+		sets = append(sets, project.DependencyManagement.Dependencies)
+	}
+	var held []Patch
+	for _, deps := range sets {
+		if deps == nil {
+			continue
+		}
+		for _, dep := range *deps {
+			if !isPropertyReference(dep.Version) {
+				continue
+			}
+			name := strings.TrimSuffix(strings.TrimPrefix(dep.Version, "${"), "}")
+			requested, ok := propertyPatches[name]
+			if !ok {
+				continue
+			}
+			current, exists := project.Properties.Entries[name]
+			if !exists || !mavenversion.IsDowngrade(current, requested) {
+				continue
+			}
+			for _, patch := range patches {
+				if patch.Version != "" && depMatchesPatch(dep, patch) {
+					held = append(held, patch)
+				}
+			}
+		}
+	}
+	return held
+}
+
+// keptFamilyMember returns a skipped patch in the same group and at the same
+// requested version as p, if there is one.
+func keptFamilyMember(p Patch, skipped []Patch) (Patch, bool) {
+	i := slices.IndexFunc(skipped, func(s Patch) bool {
+		return s.GroupID == p.GroupID && s.Version == p.Version
+	})
+	if i < 0 {
+		return Patch{}, false
+	}
+	return skipped[i], true
 }

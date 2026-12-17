@@ -151,6 +151,51 @@ func TestMaven_Update_DowngradeSkipped(t *testing.T) {
 	}
 }
 
+// TestMaven_Update_FamilyKeptTogether covers pins that move jackson-databind
+// and jackson-core in lockstep. TomEE declares jackson-databind (kept at its
+// newer 2.22.4) but not jackson-core. Adding jackson-core at the older pinned
+// version would split the family, so an undeclared pin is skipped when a pin
+// in the same group at the same version was skipped as a downgrade. Other
+// undeclared pins are still added.
+func TestMaven_Update_FamilyKeptTogether(t *testing.T) {
+	const jacksonCore = "com.fasterxml.jackson.core:jackson-core"
+	tests := []struct {
+		name    string
+		deps    []languages.Dependency
+		wantPin string // "" when jackson-core must not be added
+	}{{
+		name: "undeclared member at the skipped version",
+		deps: []languages.Dependency{
+			mavenDep("com.fasterxml.jackson.core", "jackson-databind", "2.21.7", ""),
+			mavenDep("com.fasterxml.jackson.core", "jackson-core", "2.21.7", ""),
+		},
+	}, {
+		name: "undeclared member at a different version",
+		deps: []languages.Dependency{
+			mavenDep("com.fasterxml.jackson.core", "jackson-databind", "2.21.7", ""),
+			mavenDep("com.fasterxml.jackson.core", "jackson-core", "2.23.0", ""),
+		},
+		wantPin: "2.23.0",
+	}, {
+		name:    "undeclared pin with no skipped member",
+		deps:    []languages.Dependency{mavenDep("com.fasterxml.jackson.core", "jackson-core", "2.21.7", "")},
+		wantPin: "2.21.7",
+	}}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := copyTomeePom(t)
+			updateAndValidate(t, &languages.UpdateConfig{RootDir: dir, Dependencies: tt.deps})
+
+			project := parsePomIn(t, dir)
+			checkProps(t, project, map[string]string{"version.jackson": "2.22.4"})
+			if got, _ := managedVersion(project, jacksonCore); got != tt.wantPin {
+				t.Errorf("managed %s version: got = %q, want = %q", jacksonCore, got, tt.wantPin)
+			}
+		})
+	}
+}
+
 // TestMaven_Update_DowngradeSkippedInParentPOM covers a module whose
 // dependency reads a property its parent POM defines: the parent's value is
 // the current version, so an older request must leave it alone.
