@@ -450,7 +450,11 @@ func PatchProject(ctx context.Context, project *gopom.Project, patches []Patch, 
 			project.DependencyManagement.Dependencies = &[]gopom.Dependency{}
 		}
 
-		for _, md := range missingDeps {
+		for _, md := range patches {
+			if _, missing := missingDeps[md]; !missing {
+				continue
+			}
+			delete(missingDeps, md)
 			clog.InfoContextf(ctx, "Adding missing dependency: %s:%s @ %s", md.GroupID, md.ArtifactID, md.Version)
 			// A wildcard (unset) or "none" patch that matched nothing falls back to
 			// pinning the plain classifier-less artifact.
