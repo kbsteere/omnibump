@@ -218,3 +218,20 @@ func TestMaven_Validate_NonVersionPropertyMismatch(t *testing.T) {
 		t.Fatalf("Validate() error = %v, want ErrPropertyValidationFailed", err)
 	}
 }
+
+// TestMaven_Update_ScopeOnlyKeepsPropertyValue covers a versionless entry
+// (groupId@artifactId@@provided) for a dependency whose version is a property.
+// The entry carries no version, so the property must keep its value.
+func TestMaven_Update_ScopeOnlyKeepsPropertyValue(t *testing.T) {
+	dir := copyTomeePom(t)
+	cfg := &languages.UpdateConfig{
+		RootDir:      dir,
+		Dependencies: []languages.Dependency{mavenDep("org.apache.activemq", "activemq-broker", "", "provided")},
+	}
+	if err := (&Maven{}).Update(t.Context(), cfg); err != nil {
+		t.Fatalf("Update() error = %v", err)
+	}
+	if got := readPomProperty(t, dir, "version.activemq"); got != "6.3.3" {
+		t.Errorf("property version.activemq: got = %q, want = %q", got, "6.3.3")
+	}
+}

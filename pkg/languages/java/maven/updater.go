@@ -217,6 +217,13 @@ func dependencyPropertyUpdates(ctx context.Context, pomPath string, patches []Pa
 					}
 					continue
 				}
+				// A versionless entry only sets scope; it must not write an
+				// empty value into the property.
+				if patch.Version == "" {
+					clog.InfoContextf(ctx, "Found %s:%s — patch has no version, preserving property %s",
+						patch.GroupID, patch.ArtifactID, propertyName)
+					continue
+				}
 				if propertyValue, alreadySet := propertyValues[propertyName]; alreadySet {
 					if propertyValue != patch.Version {
 						return nil, nil, fmt.Errorf("%w: dependencies using property %s request both %s and %s",
@@ -373,6 +380,15 @@ func applyPatchesToDeps(ctx context.Context, deps *[]gopom.Dependency, patches [
 			if !depMatchesPatch(dep, patch) {
 				continue
 			}
+			// A patch with no version is a scope-only entry (e.g. scope: provided
+			// to suppress a relocated artifact). Don't overwrite the existing version,
+			// or the property it reads.
+			if patch.Version == "" {
+				clog.InfoContextf(ctx, "Found %s:%s — patch has no version, preserving existing version %s",
+					patch.GroupID, patch.ArtifactID, dep.Version)
+				delete(missingDeps, patch)
+				continue
+			}
 			if isPropertyReference(dep.Version) {
 				propName := strings.TrimSuffix(strings.TrimPrefix(dep.Version, "${"), "}")
 				if _, alreadySet := propertyPatches[propName]; !alreadySet {
@@ -383,14 +399,6 @@ func applyPatchesToDeps(ctx context.Context, deps *[]gopom.Dependency, patches [
 					clog.InfoContextf(ctx, "Patching %s:%s via property %s to %s (property already updated)",
 						patch.GroupID, patch.ArtifactID, dep.Version, propertyPatches[propName])
 				}
-				delete(missingDeps, patch)
-				continue
-			}
-			// A patch with no version is a scope-only entry (e.g. scope: provided
-			// to suppress a relocated artifact). Don't overwrite the existing version.
-			if patch.Version == "" {
-				clog.InfoContextf(ctx, "Found %s:%s — patch has no version, preserving existing version %s",
-					patch.GroupID, patch.ArtifactID, dep.Version)
 				delete(missingDeps, patch)
 				continue
 			}

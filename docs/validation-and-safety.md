@@ -123,6 +123,8 @@ omnibump --packages "org.apache.activemq@activemq-broker@6.2.7"
 ### Scope Preservation
 
 - Maintains dependency scope (compile, test, runtime, provided) during updates
+- A versionless entry (`groupId@artifactId@@provided`) never changes an
+  existing version or the property it reads
 
 ## Gradle Validation
 
