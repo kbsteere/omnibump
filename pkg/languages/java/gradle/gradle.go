@@ -159,8 +159,9 @@ func (g *Gradle) Validate(ctx context.Context, cfg *languages.UpdateConfig) erro
 	}
 
 	var failures []string
+	kept := findKeptFamilies(model, cfg.Dependencies)
 	for _, dep := range cfg.Dependencies {
-		if failure := validateDependency(model, dep); failure != "" {
+		if failure := validateDependency(model, dep, kept); failure != "" {
 			failures = append(failures, failure)
 		}
 	}
@@ -192,8 +193,9 @@ type effectiveVersion struct {
 }
 
 // validateDependency verifies that at least one mechanism resolves the
-// dependency to the expected version. Returns a failure description or "".
-func validateDependency(model *projectModel, dep languages.Dependency) string {
+// dependency to the expected version. A dependency the update held back with
+// its family (see findKeptFamilies) passes. Returns a failure description or "".
+func validateDependency(model *projectModel, dep languages.Dependency, kept map[familyKey]string) string {
 	if dep.Version == "" {
 		return ""
 	}
@@ -205,6 +207,9 @@ func validateDependency(model *projectModel, dep languages.Dependency) string {
 
 	versions := effectiveVersions(model, module, group, artifact)
 	if len(versions) == 0 {
+		if _, held := kept[familyKey{group, dep.Version}]; held {
+			return ""
+		}
 		return fmt.Sprintf("%s: not found in project after update", module)
 	}
 	// Every site must hold the request or a newer version: the update leaves

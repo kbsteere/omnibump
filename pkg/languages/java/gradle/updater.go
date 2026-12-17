@@ -74,6 +74,38 @@ type updatePlan struct {
 	// as bundled into a shipped artifact (fat jar, capsule, war, ...) plus any
 	// supplied explicitly via UpdateConfig.GradleForceConfigurations.
 	extraConfigs []string
+
+	// keptFamilies maps a requested group and version to a module of that
+	// group the project keeps at a newer version; see findKeptFamilies.
+	keptFamilies map[familyKey]string
+}
+
+// familyKey identifies the modules of one group requested at one version.
+type familyKey struct {
+	group, version string
+}
+
+// findKeptFamilies finds requested dependencies the project already declares
+// at a newer version, keyed by group and requested version. Families such as
+// jackson or netty are pinned in lockstep, so an undeclared member requested
+// at the same version is held back with them rather than force-pinned below
+// the member that was kept.
+func findKeptFamilies(model *projectModel, deps []languages.Dependency) map[familyKey]string {
+	kept := make(map[familyKey]string)
+	for _, dep := range deps {
+		if dep.Replace || dep.OldName != "" {
+			continue
+		}
+		group, artifact, err := depCoordinates(dep)
+		if err != nil {
+			continue
+		}
+		module := group + ":" + artifact
+		if olderThanDeclared(declaredVersions(model, module), dep.Version) {
+			kept[familyKey{group, dep.Version}] = module
+		}
+	}
+	return kept
 }
 
 // computeExtraConfigs unions the statically detected ship configurations with
@@ -109,6 +141,7 @@ func resolveUpdates(ctx context.Context, model *projectModel, cfg *languages.Upd
 		requested:    make(map[string]string),
 		properties:   cfg.Properties,
 		extraConfigs: computeExtraConfigs(model, cfg),
+		keptFamilies: findKeptFamilies(model, cfg.Dependencies),
 	}
 
 	if err := plan.applyProperties(ctx); err != nil {
@@ -281,6 +314,8 @@ func (p *updatePlan) applyDependency(ctx context.Context, dep languages.Dependen
 	// ones older than the request are edited.
 	declared := declaredVersions(p.model, module)
 	newer := olderThanDeclared(declared, dep.Version)
+	kept, keptFamily := p.keptFamilies[familyKey{group, dep.Version}]
+	keptFamily = keptFamily && len(declared) == 0
 
 	catalogHandled, err := p.applyCatalogTier(ctx, module, dep.Version)
 	if err != nil {
@@ -325,6 +360,8 @@ func (p *updatePlan) applyDependency(ctx context.Context, dep languages.Dependen
 			default:
 				clog.WarnContextf(ctx, "Not pinning %s: the newest declared version (%s) comes from a group-wide resolution rule, which may not cover this module", module, highest)
 			}
+		case keptFamily:
+			clog.WarnContextf(ctx, "Not pinning %s to %s: %s in the same group is kept at a newer version", module, dep.Version, kept)
 		default:
 			if err := p.requireVersion("dependency "+module, dep.Version); err != nil {
 				return err
@@ -333,7 +370,7 @@ func (p *updatePlan) applyDependency(ctx context.Context, dep languages.Dependen
 		}
 	}
 
-	if !catalogHandled && !declHandled && !ruleHandled && !newer {
+	if !catalogHandled && !declHandled && !ruleHandled && !newer && !keptFamily {
 		clog.InfoContextf(ctx, "Dependency %s not declared in any Gradle file: pinning via managed block force", module)
 	}
 	return nil

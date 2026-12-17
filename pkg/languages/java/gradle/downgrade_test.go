@@ -133,3 +133,50 @@ func TestGradle_Update_KeepsClassifierInVersionVariable(t *testing.T) {
 		}
 	}
 }
+
+// TestGradle_Update_FamilyKeptTogether pins log4j-core, which the catalog
+// keeps at a newer 2.25.3, together with log4j-slf4j2-impl, which the build
+// does not declare. Force-pinning log4j-slf4j2-impl at the older version
+// would split the log4j family, so an undeclared pin is skipped when a pin in
+// the same group at the same version was skipped as a downgrade. Other
+// undeclared pins are still force-pinned.
+func TestGradle_Update_FamilyKeptTogether(t *testing.T) {
+	const undeclared = "org.apache.logging.log4j:log4j-slf4j2-impl"
+	tests := []struct {
+		name    string
+		deps    []languages.Dependency
+		wantPin string // "" when undeclared must not be pinned
+	}{{
+		name: "undeclared member at the skipped version",
+		deps: []languages.Dependency{
+			{Name: "org.apache.logging.log4j:log4j-core", Version: "2.25.1"},
+			{Name: undeclared, Version: "2.25.1"},
+		},
+	}, {
+		name: "undeclared member at a different version",
+		deps: []languages.Dependency{
+			{Name: "org.apache.logging.log4j:log4j-core", Version: "2.25.1"},
+			{Name: undeclared, Version: "2.25.4"},
+		},
+		wantPin: "2.25.4",
+	}, {
+		name:    "undeclared pin with no skipped member",
+		deps:    []languages.Dependency{{Name: undeclared, Version: "2.25.1"}},
+		wantPin: "2.25.1",
+	}}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := copyFixture(t, "opensearch-style")
+			updateAndValidate(t, &languages.UpdateConfig{RootDir: dir, Dependencies: tt.deps})
+
+			if got := readFile(t, filepath.Join(dir, "gradle", "libs.versions.toml")); !strings.Contains(got, `log4j                   = "2.25.3"`) {
+				t.Errorf("catalog log4j changed:\n%s", got)
+			}
+			pins := managedPins(t, dir)
+			if got := pins[undeclared]; got != tt.wantPin {
+				t.Errorf("%s pin: got = %q, want = %q", undeclared, got, tt.wantPin)
+			}
+		})
+	}
+}

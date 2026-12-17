@@ -125,8 +125,11 @@ omnibump --packages "github.com/docker/docker@v28.0.0"
   When the highest declared version is in a newer major line, the whole build
   moves to that major, including sites that asked for an older one. A fix that
   is only available in the newer major therefore upgrades every site
-- A module the build does not declare is force-pinned at the requested version,
-  which can still lower a version that would otherwise arrive transitively
+- A module the build does not declare is force-pinned at the requested
+  version, which can still lower a version that would otherwise arrive
+  transitively, unless another requested module in the same group at the same
+  version was skipped as a downgrade. In that case the module is not pinned and
+  is not checked by Validate, so it can keep a version below the request
 - A group-wide resolution rule can set a version for modules it excludes, and
   its version is not known to match each module. When the newest declared
   version comes only from such a rule, no managed pin is written and a warning
