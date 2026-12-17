@@ -133,6 +133,8 @@ omnibump --packages "github.com/docker/docker@v28.0.0"
   names the rule, unless an earlier managed pin sits below the request; that pin
   is then set to the request. Validate still accepts the rule's version, so a
   module the rule excludes can resolve below the request without an error
+- A classifier or extension kept with a version
+  (`2.0.61.Final:linux-x86_64`) is preserved when the version is bumped
 
 ### Format Detection
 

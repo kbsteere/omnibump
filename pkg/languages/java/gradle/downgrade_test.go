@@ -110,3 +110,26 @@ func TestGradle_Update_DowngradeSkipped(t *testing.T) {
 		})
 	}
 }
+
+// TestGradle_Update_KeepsClassifierInVersionVariable uses linkedin/ambry,
+// which keeps the netty-tcnative classifier inside the version variable
+// ("2.0.61.Final:linux-x86_64"). Bumping the version must keep each
+// variable's classifier, or Gradle resolves the classifier-less jar, which
+// has no native library.
+func TestGradle_Update_KeepsClassifierInVersionVariable(t *testing.T) {
+	dir := copyFixture(t, "ambry-real")
+	updateAndValidate(t, &languages.UpdateConfig{
+		RootDir:      dir,
+		Dependencies: []languages.Dependency{{Name: "io.netty:netty-tcnative-boringssl-static", Version: "2.0.70.Final"}},
+	})
+
+	got := readFile(t, filepath.Join(dir, "gradle", "dependency-versions.gradle"))
+	for _, want := range []string{
+		`nettyTcNativeBoringSSLStatic_linux_x86_64 = "2.0.70.Final:linux-x86_64"`,
+		`nettyTcNativeBoringSSLStatic_osx_aarch_64 = "2.0.70.Final:osx-aarch_64"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("dependency-versions.gradle does not contain %q:\n%s", want, got)
+		}
+	}
+}
